@@ -212,6 +212,8 @@ struct CloudBrowserView: View {
     /// 视频卡片 16:9，列宽太小会让卡片只有几十像素高、封面和标题挤成一团。
     /// 提到 200 → 高度约 112pt，iPad 上一屏 4~6 列，观感接近图片网格。
     private let videoColumns = [GridItem(.adaptive(minimum: 200), spacing: 10)]
+    /// 复制网盘路径的轻提示（对齐网页版 setCopyMsg「已复制网盘路径」）
+    @State private var copyToast: String?
 
     init(root: CloudRoot? = nil, dir: String? = nil) {
         self.root = root
@@ -251,6 +253,7 @@ struct CloudBrowserView: View {
         .onChange(of: vm.query) { _ in Task { await vm.reload() } }
         .bottomBarClearance()
         .appBackground()
+        .overlay(alignment: .bottom) { copyToastCapsule }
         .fullScreenCover(item: $feedRequest) { request in
             ShortFeedView(viewModel: feedVM,
                           startIndex: request.startIndex,
@@ -272,9 +275,16 @@ struct CloudBrowserView: View {
             onColumnsChange: { columns = $0; PhotoGridPrefs.save("cloudBrowser", $0) },
             onSelect: openImage,
             onReachEnd: { Task { await vm.loadMore() } },
-            onRefresh: { await vm.reload() }
+            onRefresh: { await vm.reload() },
             // 🔴 缓存策略与相册完全一致：不传 gridThumbPixel（=0），
             // 网格走 ImageCache.load 原图档（内存+磁盘+ETag 300s），不再用云端专属降采样档。
+            // 🔴 卡片信息条 = 网页版图片卡 hover overlay 的移动端形态：
+            // 底部渐变常显「文件名 + 网盘路径」，点路径复制（轻提示反馈）。
+            captionProvider: { photo in
+                guard let rel = photo.cloudRelPath, !rel.isEmpty else { return nil }
+                return PhotoGridCaption(fileName: photo.fileName ?? "", relPath: rel)
+            },
+            onCopyCaption: { copyRelPath($0) }
         )
         .overlay {
             if vm.items.isEmpty && vm.isLoading {
@@ -288,7 +298,17 @@ struct CloudBrowserView: View {
         // 翻页加载提示：悬浮在底部，不进 VStack、不占布局高度 ——
         // PhotoGrid 自己滚，不能再塞 footer 进内容（那会走回 fitsContent 连锁老路）。
         .overlay(alignment: .bottom) {
-            if vm.isLoading && !vm.items.isEmpty { loadingMoreIndicator }
+            if vm.isLoading && !vm.items.isEmpty {
+                loadingMoreIndicator
+            } else if !vm.hasMore && !vm.items.isEmpty {
+                // 对齐网页版触底状态「已全部加载 · 共 N 项」
+                Text("已全部加载 · 共 \(vm.total) 项")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    .background(.regularMaterial, in: Capsule())
+                    .padding(.bottom, 16)
+            }
         }
     }
 
@@ -394,10 +414,19 @@ struct CloudBrowserView: View {
             Text("视频 · \(vm.videoItems.count)").font(.caption).foregroundStyle(.secondary)
             LazyVGrid(columns: videoColumns, spacing: 10) {
                 ForEach(vm.videoItems) { item in
-                    // 🔴 不再用 Button 包整卡：卡片内有复制路径的 Button，
+                    // 🔴 不再用 Button 包整卡：卡片内有复制路径的热区，
                     // 嵌套 Button 会让外层点击（播放）整个失效。改用卡片自带 onTapGesture。
-                    CloudVideoCard(item: item, coverURL: covers[item.id], onPlay: { startPlay(item) })
+                    CloudVideoCard(item: item, coverURL: covers[item.id],
+                                   onPlay: { startPlay(item) },
+                                   onCopyPath: { copyRelPath($0) })
                 }
+            }
+            if !vm.hasMore && !vm.videoItems.isEmpty {
+                // 对齐网页版触底状态
+                Text("已全部加载 · 共 \(vm.total) 项")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.top, 4)
             }
         }
     }
@@ -432,6 +461,30 @@ struct CloudBrowserView: View {
         guard let start = videos.firstIndex(where: { $0.id == item.id }) else { return }
         feedRequest = CloudFeedRequest(items: videos, startIndex: start)
     }
+
+    /// 复制网盘路径 + 底部轻提示（图片信息条 / 视频卡片共用，对齐网页版 setCopyMsg）。
+    private func copyRelPath(_ rel: String) {
+        UIPasteboard.general.string = rel
+        withAnimation(.easeInOut(duration: 0.15)) { copyToast = "已复制网盘路径" }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                if copyToast == "已复制网盘路径" { copyToast = nil }
+            }
+        }
+    }
+
+    /// 复制反馈胶囊（悬浮底部，1.5s 自动消失）
+    @ViewBuilder
+    private var copyToastCapsule: some View {
+        if let msg = copyToast {
+            Text(msg)
+                .font(.caption)
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 14).padding(.vertical, 8)
+                .background(.regularMaterial, in: Capsule())
+                .padding(.bottom, 48)
+        }
+    }
 }
 
 /// 云视频刷流请求：整批视频 + 点中的起始下标。Identifiable 供 fullScreenCover(item:) 用。
@@ -459,76 +512,65 @@ private func cloudCoverKey(_ name: String) -> String {
     return s.trimmingCharacters(in: .whitespaces)
 }
 
-/// 云端视频卡片：同目录预览图铺满 16:9 + 播放角标 + 底部渐变标题。
+/// 云端视频卡片：对齐网页版 CloudVideoCard 展示形式 ——
+/// 16:9 封面在上（播放角标左上角品牌色）+ 下方文件名 + 网盘路径（点按复制，独立于封面）。
 /// 无封面/加载失败时 RemoteImage 自动降级到渐变 + 胶片图标占位，不会开天窗。
+/// 🔴 布局与网页版一致：信息在卡片主体内、不覆盖在封面上（旧版渐变覆盖已废弃）。
 private struct CloudVideoCard: View {
     let item: CloudItem
     let coverURL: URL?
     var onPlay: () -> Void = {}
+    var onCopyPath: ((String) -> Void)? = nil
 
     var body: some View {
-        // 🔴 必须先量出列宽、算出确切高度再钉给封面：
-        // RemoteImage 内部是 Image.resizable().scaledToFill()，拿不到确定尺寸时会按
-        // 原图像素当 ideal size（预览图动辄 3000×4000），把 ZStack 撑破 → 播放角标
-        // 和文件名被挤出可视区，只剩一张铺满的大图（视频 tab「错乱」的根因）。
-        // 与 ShortsView/MediaListView 的封面写法一致：imageFilled + 外层 frame(width:height:)。
-        // 外层 aspectRatio 按列宽推出卡片高度（GeometryReader 自身不给高度）。
-        GeometryReader { geo in
-            let w = geo.size.width
-            let h = w * 9.0 / 16.0
-            ZStack(alignment: .bottom) {
-                // 封面铺满裁切；ImageCache 两层缓存，动图取第一帧静态显示（封面无需动）
+        VStack(spacing: 6) {
+            // 🔴 封面 16:9：aspectRatio 定死宽高比，RemoteImage 铺满裁切；
+            // 必须显式比例 —— scaledToFill 拿不到确定尺寸时会按原图像素撑破布局。
+            ZStack(alignment: .topLeading) {
                 RemoteImage(url: coverURL, fallbackIcon: "film",
                             fallbackColors: [Color.purple.opacity(0.35), Color.blue.opacity(0.18)])
                     .imageFilled()
-                    .frame(width: w, height: h)
-                    .clipped()
-
-                // 顶部中央播放角标（半透明圆底，任何封面颜色上都清晰）
                 Image(systemName: "play.fill")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 30, height: 30)
-                    .background(.black.opacity(0.45), in: Circle())
-                    .frame(width: w, height: h, alignment: .center)
-
-                // 底部渐变 + 文件名（保证浅色封面上的文字可读）
-                LinearGradient(colors: [.clear, .black.opacity(0.72)], startPoint: .center, endPoint: .bottom)
-                    .frame(width: w, height: 44)
-
-                // 文件名 + 网盘路径（点按复制）。视频不进看图器，路径只能在卡片上看。
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(item.displayName)
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                        .multilineTextAlignment(.leading)
-                        .frame(width: w, alignment: .leading)
-                    if !item.relPath.isEmpty {
-                        // 🔴 用 onTapGesture 而非 Button：子视图手势会优先消费、不会冒泡到
-                        // 外层卡片的 onTapGesture（播放），也不会像嵌套 Button 那样吞掉滚动。
-                        HStack(spacing: 3) {
-                            Text(item.relPath)
-                                .font(.system(size: 9))
-                                .foregroundStyle(.white.opacity(0.75))
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            Image(systemName: "doc.on.doc")
-                                .font(.system(size: 9))
-                                .foregroundStyle(.white.opacity(0.75))
-                        }
-                        .onTapGesture { UIPasteboard.general.string = item.relPath }
-                    }
-                }
-                .frame(width: w, alignment: .leading)
-                .padding(.horizontal, 6)
-                .padding(.bottom, 4)
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(Theme.brand)
+                    .padding(6)
             }
-            .frame(width: w, height: h)
-            .cornerRadius(7)
-            .clipped()
+            .aspectRatio(16 / 9, contentMode: .fit)
+            .clipShape(RoundedRectangle(cornerRadius: 7))
+
+            // 文件名（居中单行截断，同网页版 text-xs truncate）
+            Text(item.displayName)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 4)
+
+            // 网盘路径（等宽小字，点按复制；子视图手势优先、不冒泡到卡片播放）
+            if !item.relPath.isEmpty {
+                HStack(alignment: .top, spacing: 3) {
+                    Text(item.relPath)
+                        .font(.system(size: 10, weight: .regular, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                    Image(systemName: "doc.on.doc")
+                        .font(.system(size: 9))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 4)
+                .onTapGesture { onCopyPath?(item.relPath) }
+            }
         }
-        .aspectRatio(16 / 9, contentMode: .fit)
+        .padding(8)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(Color.secondary.opacity(0.22), lineWidth: 1)
+        )
         .onTapGesture { onPlay() }
     }
 }
@@ -550,7 +592,8 @@ final class CloudBrowserViewModel: ObservableObject {
     let dir: String?
     /// 一次拉混合数据本地分组：视频占比小，页大一点减少「加载更多」点击
     private let pageSize = 200
-    private var total = 0
+    /// 服务端过滤后的总数（触底提示「已全部加载 · 共 N 项」用）
+    @Published private(set) var total = 0
     /// 🔴 请求代次：下拉刷新/搜索都 +1。旧请求返回时若代次已变直接丢弃，
     /// 避免残页 append 进新列表造成排序错乱。
     private var epoch = 0

@@ -34,6 +34,11 @@ struct PhotoGrid: View {
     /// 网格缩略图降采样长边像素。0=走原 load（默认，其它页面零影响）；
     /// >0=静态图按此尺寸本地降采样解码（云端原图专用，防 OOM；独立缓存档不碰看图器原图）。
     var gridThumbPixel: Int = 0
+    /// 卡片信息条提供者（云端浏览器专用，对齐网页版图片卡 hover overlay 的移动端形态）：
+    /// 底部渐变条常显「文件名 + 网盘路径」，点路径复制。返回 nil / 不传 = 不显示，相册零影响。
+    var captionProvider: ((Photo) -> PhotoGridCaption?)? = nil
+    /// 点信息条路径的复制回调（外层统一做 UIPasteboard + 轻提示）。
+    var onCopyCaption: ((String) -> Void)? = nil
 
     /// fitsContent 模式的内容总高，由布局回调持续更新
     @State private var contentHeight: CGFloat = 0
@@ -55,6 +60,8 @@ struct PhotoGrid: View {
             onReachEnd: onReachEnd,
             onRefresh: onRefresh,
             gridThumbPixel: gridThumbPixel,
+            captionProvider: captionProvider,
+            onCopyCaption: onCopyCaption,
             onContentHeight: { height in
                 // 负高度/NaN 一律挡掉：.frame(height:) 收到负数等于没给，收到 NaN 更糟
                 guard height.isFinite, height > 0 else { return }
@@ -70,6 +77,14 @@ struct PhotoGrid: View {
     }
 }
 
+// MARK: - 卡片信息条内容（云端浏览器专用）
+/// 对齐网页版云浏览器图片卡 hover overlay：文件名 + 115 网盘完整路径（rel_path）。
+/// 网页版靠 hover 显示，手机没 hover → 网格底部常显窄渐变条（与云视频卡片渐变标题同风格）。
+struct PhotoGridCaption {
+    let fileName: String
+    let relPath: String
+}
+
 // MARK: - 照片瀑布流网格（UIKit 承载）
 private struct PhotoGridRepresentable: UIViewRepresentable {
     let photos: [Photo]
@@ -82,6 +97,8 @@ private struct PhotoGridRepresentable: UIViewRepresentable {
     var onReachEnd: () -> Void = {}
     var onRefresh: (() async -> Void)? = nil
     var gridThumbPixel: Int = 0
+    var captionProvider: ((Photo) -> PhotoGridCaption?)? = nil
+    var onCopyCaption: ((String) -> Void)? = nil
     /// 内容总高变化（MasonryLayout 每次 prepare 后高度变了就回调）
     var onContentHeight: ((CGFloat) -> Void)? = nil
 
@@ -227,7 +244,14 @@ private struct PhotoGridRepresentable: UIViewRepresentable {
         func collectionView(_ collectionView: UICollectionView, cellForItemAt indexPath: IndexPath) -> UICollectionViewCell {
             let cell = collectionView.dequeueReusableCell(withReuseIdentifier: PhotoCell.reuseID, for: indexPath) as! PhotoCell
             let photo = parent.photos[indexPath.item]
-            cell.configure(with: photo, gridThumbPixel: parent.gridThumbPixel) { [weak self] ratio in
+            // 云端浏览器信息条：provider 返回 nil 的照片不显示（相册等页面不传 provider = 全部 nil）
+            let caption = parent.captionProvider?(photo)
+            cell.configure(with: photo,
+                           gridThumbPixel: parent.gridThumbPixel,
+                           caption: caption,
+                           onCopyCaptionPath: caption.map { c in { [weak self] in
+                               self?.parent.onCopyCaption?(c.relPath)
+                           } }) { [weak self] ratio in
                 self?.updateRatio(for: photo.id, ratio: ratio)
             }
             return cell
@@ -351,6 +375,15 @@ final class PhotoCell: UICollectionViewCell {
     private let imageView = UIImageView()
     /// 左下角胶囊角标（语义搜索的相似度）。photo.badge 为 nil 时不显示
     private let badgeLabel = BadgeLabel()
+    // MARK: 信息条（云端浏览器专用：底部渐变 + 文件名 + 网盘路径，点路径复制）
+    private let captionOverlay = UIView()
+    private let captionGradient = CAGradientLayer()
+    private let captionNameLabel = UILabel()
+    private let captionPathLabel = UILabel()
+    private let captionPathIcon = UIImageView()
+    /// 路径行的复制热区（整行可点）；nil = 本 cell 没有信息条
+    private let captionPathRow = UIStackView()
+    private var onCopyCaptionPath: (() -> Void)?
     private var currentURL: URL?
     private var gridThumbPixel: Int = 0
     private var onImageLoaded: ((CGFloat) -> Void)?
@@ -390,6 +423,64 @@ final class PhotoCell: UICollectionViewCell {
             badgeLabel.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 6),
             badgeLabel.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -6),
         ])
+
+        setupCaptionOverlay()
+    }
+
+    /// 信息条：对齐网页版图片卡 hover overlay（黑渐变 + 文件名 + 等宽小字网盘路径）。
+    /// 🔴 默认 hidden，configure 传 caption 才显示 —— 相册等所有现有页面零影响。
+    /// 🔴 点路径 = 子视图 UITapGestureRecognizer（cancelsTouchesInView 默认 true 会取消
+    /// cell 的 touches）→ 只复制、不触发 didSelectItemAt 开看图器；离散 tap 不影响滚动。
+    private func setupCaptionOverlay() {
+        captionGradient.colors = [UIColor.clear.cgColor, UIColor.black.withAlphaComponent(0.72).cgColor]
+        captionGradient.startPoint = CGPoint(x: 0.5, y: 0)
+        captionGradient.endPoint = CGPoint(x: 0.5, y: 1)
+        captionOverlay.layer.addSublayer(captionGradient)
+        captionOverlay.isUserInteractionEnabled = true
+        captionOverlay.translatesAutoresizingMaskIntoConstraints = false
+        captionOverlay.isHidden = true
+        contentView.addSubview(captionOverlay)
+
+        captionNameLabel.font = .systemFont(ofSize: 11, weight: .medium)
+        captionNameLabel.textColor = .white
+        captionNameLabel.numberOfLines = 1
+        captionPathLabel.font = .monospacedSystemFont(ofSize: 9, weight: .regular)
+        captionPathLabel.textColor = UIColor.white.withAlphaComponent(0.75)
+        captionPathLabel.numberOfLines = 2
+        captionPathLabel.lineBreakMode = .byTruncatingMiddle
+        let iconConfig = UIImage.SymbolConfiguration(pointSize: 9, weight: .regular)
+        captionPathIcon.image = UIImage(systemName: "doc.on.doc", withConfiguration: iconConfig)
+        captionPathIcon.tintColor = UIColor.white.withAlphaComponent(0.75)
+        captionPathIcon.contentMode = .top
+        captionPathRow.axis = .horizontal
+        captionPathRow.alignment = .top
+        captionPathRow.spacing = 3
+        captionPathRow.addArrangedSubview(captionPathLabel)
+        captionPathRow.addArrangedSubview(captionPathIcon)
+        captionPathRow.isUserInteractionEnabled = true
+        let copyTap = UITapGestureRecognizer(target: self, action: #selector(copyPathTapped))
+        captionPathRow.addGestureRecognizer(copyTap)
+
+        let rows = UIStackView(arrangedSubviews: [captionNameLabel, captionPathRow])
+        rows.axis = .vertical
+        rows.alignment = .leading
+        rows.spacing = 1
+        rows.translatesAutoresizingMaskIntoConstraints = false
+        captionOverlay.addSubview(rows)
+        NSLayoutConstraint.activate([
+            captionOverlay.topAnchor.constraint(equalTo: contentView.topAnchor),
+            captionOverlay.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
+            captionOverlay.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
+            captionOverlay.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
+            rows.leadingAnchor.constraint(equalTo: captionOverlay.leadingAnchor, constant: 6),
+            rows.trailingAnchor.constraint(lessThanOrEqualTo: captionOverlay.trailingAnchor, constant: -6),
+            rows.bottomAnchor.constraint(equalTo: captionOverlay.bottomAnchor, constant: -4),
+        ])
+    }
+
+    @objc private func copyPathTapped() {
+        UISelectionFeedbackGenerator().selectionChanged()
+        onCopyCaptionPath?()
     }
 
     required init?(coder: NSCoder) {
@@ -401,16 +492,41 @@ final class PhotoCell: UICollectionViewCell {
         currentURL = nil
         gridThumbPixel = 0
         onImageLoaded = nil
+        onCopyCaptionPath = nil
         imageView.image = nil
         badgeLabel.text = nil
         badgeLabel.isHidden = true
+        captionOverlay.isHidden = true
     }
 
-    func configure(with photo: Photo, gridThumbPixel: Int = 0, onImageLoaded: ((CGFloat) -> Void)? = nil) {
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        // 渐变层跟随 cell 尺寸（复用尺寸变化时也要更新）
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        captionGradient.frame = captionOverlay.bounds
+        CATransaction.commit()
+    }
+
+    func configure(with photo: Photo, gridThumbPixel: Int = 0,
+                   caption: PhotoGridCaption? = nil,
+                   onCopyCaptionPath: (() -> Void)? = nil,
+                   onImageLoaded: ((CGFloat) -> Void)? = nil) {
         let url = photo.thumbURL
         currentURL = url
         self.gridThumbPixel = gridThumbPixel
         self.onImageLoaded = onImageLoaded
+
+        // 信息条：云端浏览器传 caption 才显示；cell 复用时必须双向重置
+        self.onCopyCaptionPath = onCopyCaptionPath
+        if let caption, !caption.relPath.isEmpty {
+            captionOverlay.isHidden = false
+            captionNameLabel.text = caption.fileName
+            captionNameLabel.isHidden = caption.fileName.isEmpty
+            captionPathLabel.text = caption.relPath
+        } else {
+            captionOverlay.isHidden = true
+        }
 
         // 角标：语义搜索会带相似度（"87%"），普通照片为 nil
         badgeLabel.text = photo.badge
