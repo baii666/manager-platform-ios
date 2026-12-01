@@ -97,55 +97,78 @@ struct PhotoBrowserView: View {
     }
 }
 
-// MARK: - 云端浏览器首页（配置目录列表）
-/// 进入云 tab 第一屏：列出 /api/cloudlib/status 的配置入库目录 + 每目录条目数。
-/// 点某个目录 push CloudBrowserView(root:) 按 root 筛选；「全部目录」root=nil。
+// MARK: - 云端浏览器首页（目录卡片网格，对齐网页版目录首页）
+/// 进入云 tab 第一屏：GET /api/cloudlib/sets 的「目录卡片」网格 ——
+/// 每张卡 = 左主图 + 右侧竖排 5 小图（共 6 张内容预览）+ 底部渐变标题 + 图/视频数徽章，
+/// 与网页版 CloudSetCard 同构。点卡片 push CloudBrowserView(dir:) 看该目录的瀑布流。
+/// 顶部保留 root 筛选 chips（全部 + 各配置目录，对齐网页版目录首页的筛选行）。
 /// 🔴 放在本文件（不新建 .swift）：Windows 无 xcodegen，新建文件要重新 generate 且冲掉手选 Team。
 struct CloudRootListView: View {
     /// 是否处于云 tab。RootView 的 ZStack 一次性创建全部 tab，
     /// 本页的 .task 必须等真正切到云 tab 才加载，别在 App 启动瞬间发请求。
     var active: Bool = true
     @StateObject private var vm = CloudRootListViewModel()
+    /// 手机 2 列（卡片 3:2，6 图预览需要足够宽度）；iPad 自适应更多列
+    private let homeColumns = [GridItem(.adaptive(minimum: 170), spacing: 10)]
 
     var body: some View {
         Group {
-            if vm.isLoading && vm.roots.isEmpty {
+            if vm.isLoading && vm.sets.isEmpty {
                 ProgressView("加载目录…")
-            } else if !vm.error.isEmpty, vm.roots.isEmpty {
+            } else if !vm.error.isEmpty, vm.sets.isEmpty {
                 VStack(spacing: 12) {
                     Image(systemName: "exclamationmark.triangle").font(.title2).foregroundStyle(.orange)
                     Text(vm.error).font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
                     Button("重试") { Task { await vm.load() } }
                 }
             } else {
-                List {
-                    // 全部目录：root=nil，走原来的全库瀑布流
-                    NavigationLink {
-                        CloudBrowserView(root: nil)
-                    } label: {
-                        rootRow(icon: "square.stack.3d.up.fill",
-                                title: "全部目录",
-                                detail: "\(vm.totalItems) 项 · 所有配置目录",
-                                color: .accentColor)
-                    }
-                    ForEach(vm.roots) { r in
-                        NavigationLink {
-                            CloudBrowserView(root: r)
-                        } label: {
-                            rootRow(icon: "folder.fill",
-                                    title: r.netPath.isEmpty ? "（未命名目录）" : r.netPath,
-                                    detail: "\(r.activeItems) 项 · \(r.mount)",
-                                    color: .orange)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        rootChips
+                        LazyVGrid(columns: homeColumns, spacing: 10) {
+                            ForEach(vm.sets) { set in
+                                NavigationLink {
+                                    // dir= 完整目录路径（hItems dir 前缀递归），root 忽略；
+                                    // 顶栏标题取路径最后一段 = set.name
+                                    CloudBrowserView(root: nil, dir: set.dir)
+                                } label: {
+                                    CloudSetCard(set: set)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            // 触底自动翻页（60/页，与网页版同页大小）
+                            if vm.hasMore && !vm.sets.isEmpty {
+                                Color.clear.frame(height: 1)
+                                    .onAppear { Task { await vm.loadMore() } }
+                            } else if !vm.hasMore && !vm.sets.isEmpty {
+                                Text("已全部加载 · 共 \(vm.setsTotal) 个目录")
+                                    .font(.caption).foregroundStyle(.secondary)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 8)
+                            }
+                        }
+                        .padding(.horizontal, 10)
+
+                        if vm.sets.isEmpty && !vm.setsLoading {
+                            Text("还没有入库内容——在网页端点「同步目录树」后即可在此浏览")
+                                .font(.caption).foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.top, 60)
+                        }
+                        if !vm.setsError.isEmpty && !vm.sets.isEmpty {
+                            Text("\(vm.setsError) · 下拉重试")
+                                .font(.caption).foregroundStyle(.orange)
+                                .frame(maxWidth: .infinity)
                         }
                     }
+                    .padding(.top, 8)
+                    .padding(.bottom, 12)
                 }
-                .listStyle(.insetGrouped)
-                .scrollContentBackground(.hidden)
+                .refreshable { await vm.load() }
             }
         }
         .navigationTitle("云端浏览器")
         .navigationBarTitleDisplayMode(.inline)
-        .refreshable { await vm.load() }
         // 🔴 只在云 tab 激活时首次加载；切到别的 tab 不发请求。
         .task(id: active) {
             if active { await vm.load() }
@@ -154,39 +177,224 @@ struct CloudRootListView: View {
         .appBackground()
     }
 
-    private func rootRow(icon: String, title: String, detail: String, color: Color) -> some View {
-        HStack(spacing: 12) {
-            Image(systemName: icon).font(.title3).foregroundStyle(color)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.subheadline.weight(.medium)).lineLimit(1)
-                Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+    /// root 筛选 chips（对齐网页版目录首页筛选行）：全部 + 各配置目录。
+    private var rootChips: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                rootChip("全部", count: vm.totalItems, key: "")
+                ForEach(vm.roots) { r in
+                    // 🔴 r.key = Trim(netPath, "/") 只去首尾斜杠（DB 实证 root_key 形如 r18/sehuatang），
+                    // 内部斜杠保留——与后端 root_key 口径一致，别用 replacingOccurrences 去掉所有斜杠。
+                    rootChip(r.netPath.isEmpty ? "（未命名目录）" : r.netPath,
+                             count: r.activeItems, key: r.key)
+                }
             }
+            .padding(.horizontal, 10)
         }
-        .padding(.vertical, 4)
+    }
+
+    private func rootChip(_ title: String, count: Int, key: String) -> some View {
+        Button {
+            guard vm.selectedRootKey != key else { return }
+            Task { await vm.selectRoot(key) }
+        } label: {
+            HStack(spacing: 4) {
+                Text(title).lineLimit(1)
+                Text("\(count)").font(.caption2).monospacedDigit().opacity(0.6)
+            }
+            .font(.caption.weight(.medium))
+            .foregroundStyle(vm.selectedRootKey == key ? .white : Color.secondary)
+            .padding(.horizontal, 12).padding(.vertical, 6)
+            .background(vm.selectedRootKey == key ? Theme.brand : Color.secondary.opacity(0.15),
+                        in: Capsule())
+        }
+        .buttonStyle(.plain)
     }
 }
 
+/// 目录卡片：左主图(60%) + 右侧竖排小图列(40%)，合计最多 6 张（后端 preview_paths 均匀采样）。
+/// 纯视频目录无图片预览 → 主图退回 /api/cloudlib/video-cover 的视频首帧；都没有 → 渐变占位。
+/// 🔴 预览图走 /thumb 缩略图（对齐网页版 CloudSetCard；后端预热已落缓存，命中即出）。
+/// 看图器/图片浏览仍走 /raw 原图红线不变 —— 这里是目录内容预览，跟随网页版形态。
+struct CloudSetCard: View {
+    let set: CloudSet
+
+    /// 主图优先级：目录内第一张图片 → 纯视频目录的视频首帧 → 渐变占位（与网页版一致）
+    private var mainURL: URL? {
+        let mainPath = set.previewPaths.first ?? set.coverPath
+        if !mainPath.isEmpty { return AppSession.shared.client?.cloudThumbURL(path: mainPath) }
+        if set.coverKind == "video", set.coverItemID > 0 {
+            return AppSession.shared.client?.cloudVideoCoverURL(itemId: set.coverItemID)
+        }
+        return nil
+    }
+    /// 右侧最多 5 张小图，合计 6 张
+    private var sidePaths: [String] { Array(set.previewPaths.dropFirst().prefix(5)) }
+
+    var body: some View {
+        GeometryReader { geo in
+            let w = geo.size.width
+            let h = geo.size.height
+            ZStack(alignment: .topLeading) {
+                previewLayer(width: w, height: h)
+                // 左上角：图/视频数徽章（黑底白字胶囊，任何封面颜色上都清晰）
+                VStack(alignment: .leading, spacing: 4) {
+                    if set.imageCount > 0 { badge("photo", set.imageCount) }
+                    if set.videoCount > 0 { badge("play.circle", set.videoCount) }
+                }
+                .padding(8)
+            }
+            .frame(width: w, height: h)
+            .overlay(alignment: .bottom) { titleOverlay }
+        }
+        .aspectRatio(3 / 2, contentMode: .fit)
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(Color.secondary.opacity(0.22), lineWidth: 1)
+        )
+    }
+
+    /// 预览层：主图占 60% 宽，右侧小图列占 40% 均分 5 行；无小图时主图占满。
+    /// GeometryReader 拿到外层 aspectRatio(3/2) 给的确定尺寸 → imageFilled 能正确裁切。
+    private func previewLayer(width w: CGFloat, height h: CGFloat) -> some View {
+        HStack(spacing: 1) {
+            thumb(mainURL, video: set.videoCount > 0)
+                .frame(width: sidePaths.isEmpty ? w : w * 0.6, height: h)
+            if !sidePaths.isEmpty {
+                VStack(spacing: 1) {
+                    ForEach(Array(sidePaths.enumerated()), id: \.offset) { _, p in
+                        thumb(AppSession.shared.client?.cloudThumbURL(path: p), video: false)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                }
+                .frame(width: w * 0.4 - 1, height: h)
+            }
+        }
+        .frame(width: w, height: h)
+    }
+
+    /// 缩略图：加载失败 RemoteImage 自动退回渐变 + 图标占位，不会出现破图
+    private func thumb(_ url: URL?, video: Bool) -> some View {
+        RemoteImage(url: url,
+                    fallbackIcon: video ? "film" : "folder",
+                    fallbackColors: [Color.secondary.opacity(0.28), Color.secondary.opacity(0.12)])
+            .imageFilled()
+    }
+
+    private func badge(_ icon: String, _ count: Int) -> some View {
+        HStack(spacing: 3) {
+            Image(systemName: icon).font(.system(size: 9))
+            Text("\(count)").font(.system(size: 11, weight: .medium)).monospacedDigit()
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, 8).padding(.vertical, 3)
+        .background(.black.opacity(0.55), in: Capsule())
+    }
+
+    /// 底部渐变 + 标题 + 入库时间/相对路径（对齐网页版底部标题叠层）
+    private var titleOverlay: some View {
+        ZStack(alignment: .bottomLeading) {
+            LinearGradient(colors: [.clear, .black.opacity(0.85)],
+                           startPoint: .center, endPoint: .bottom)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(set.name)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text(set.lastSeen.isEmpty ? set.relDir : set.lastSeen)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.white.opacity(0.6))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            .padding(.horizontal, 10)
+            .padding(.bottom, 8)
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+@MainActor
 final class CloudRootListViewModel: ObservableObject {
     @Published var roots: [CloudRoot] = []
     @Published var totalItems: Int = 0
     @Published var isLoading = false
     @Published var error: String = ""
 
-    @MainActor
+    // MARK: 目录卡片网格（/api/cloudlib/sets）
+    @Published var sets: [CloudSet] = []
+    @Published var setsTotal = 0
+    @Published var setsLoading = false
+    @Published var setsError: String = ""
+    @Published var hasMore = true
+    /// 当前 root 筛选（"" = 全部），root_key 格式 = netPath 去斜杠
+    @Published var selectedRootKey: String = ""
+    private var loaded = 0
+    /// 🔴 请求代次：切 root/下拉刷新都 +1，旧响应直接丢弃（与 CloudBrowserViewModel 同套路）
+    private var epoch = 0
+    private let pageSize = 60
+
+    /// 首次进入 / 下拉刷新：目录 roots + 卡片网格一起刷
     func load() async {
         isLoading = true
         error = ""
         defer { isLoading = false }
-        guard let client = AppSession.shared.client else {
+        if let client = AppSession.shared.client {
+            do {
+                let resp = try await client.fetchCloudStatus()
+                roots = resp.roots
+                totalItems = resp.activeItems
+            } catch {
+                self.error = error.localizedDescription
+            }
+        } else {
             error = "未连接服务器"
+        }
+        await reloadSets()
+    }
+
+    /// 切换 root 筛选：清空列表、从头拉
+    func selectRoot(_ key: String) {
+        selectedRootKey = key
+        Task { await reloadSets() }
+    }
+
+    func reloadSets() async {
+        epoch += 1
+        await loadSetsPage(replace: true)
+    }
+
+    /// 触底翻页（60/页）
+    func loadMore() async {
+        guard hasMore, !setsLoading, !sets.isEmpty else { return }
+        await loadSetsPage(replace: false)
+    }
+
+    private func loadSetsPage(replace: Bool) async {
+        // 触底追加时若已有请求在飞则跳过；替换请求必须放行并作废旧请求
+        if !replace && setsLoading { return }
+        guard let client = AppSession.shared.client else {
+            setsError = "未连接服务器"
             return
         }
+        let myEpoch = epoch
+        setsLoading = true
+        setsError = ""
+        defer { setsLoading = false }
         do {
-            let resp = try await client.fetchCloudStatus()
-            roots = resp.roots
-            totalItems = resp.activeItems
+            let offset = replace ? 0 : loaded
+            let resp = try await client.fetchCloudSets(
+                root: selectedRootKey.isEmpty ? nil : selectedRootKey,
+                limit: pageSize, offset: offset)
+            guard myEpoch == epoch else { return }   // 代次已变：丢弃过期响应
+            if replace { sets = resp.sets } else { sets += resp.sets }
+            setsTotal = resp.total
+            loaded = (replace ? 0 : loaded) + resp.sets.count
+            hasMore = loaded < resp.total
         } catch {
-            self.error = error.localizedDescription
+            if myEpoch == epoch { setsError = error.localizedDescription }
         }
     }
 }

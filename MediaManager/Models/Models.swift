@@ -1823,3 +1823,59 @@ struct CloudItemsResponse: Codable, Sendable {
     var items: [CloudItem] = []
     var error: String? = nil
 }
+
+/// GET /api/cloudlib/sets 单条目录卡片（对齐网页版 CloudSet）。
+/// root 下按「下钻层级」取 rel_path 前N段作为一个卡片目录，递归包含其下所有子目录条目。
+struct CloudSet: Identifiable, Codable, Sendable {
+    var rootKey: String = ""
+    /// 卡片目录完整路径 = root_key + "/" + 前N段，供 /api/cloudlib/items 的 dir= 递归筛选。
+    var dir: String = ""
+    /// 显示名 = 前N段的最后一段
+    var name: String = ""
+    var relDir: String = ""
+    var depth: Int = 0
+    var imageCount: Int = 0
+    var videoCount: Int = 0
+    var otherCount: Int = 0
+    var itemCount: Int = 0
+    /// 组内最新入库时间（默认排序用）
+    var lastSeen: String = ""
+    var coverID: Int64 = 0
+    /// 代表图 local_path（仅图片）；空 = 无图片封面
+    var coverPath: String = ""
+    /// 封面类型：image=走 /thumb?path=、video=走 /api/cloudlib/video-cover?id=、空=无封面
+    var coverKind: String = ""
+    /// 组内 id 最大的媒体条目（图片或视频），视频封面用此 id
+    var coverItemID: Int64 = 0
+    /// 目录内容预览：组内图片按扫描顺序均匀采样最多 6 张 local_path，第 0 张即主图。
+    /// 纯视频目录为空 → 主图回退 cover_kind=video 的视频首帧。
+    var previewPaths: [String] = []
+
+    /// 目录路径全局唯一，作 Identifiable id
+    var id: String { dir }
+
+    enum CodingKeys: String, CodingKey {
+        case rootKey = "root_key", dir, name, relDir = "rel_dir", depth
+        case imageCount = "image_count", videoCount = "video_count"
+        case otherCount = "other_count", itemCount = "item_count"
+        case lastSeen = "last_seen", coverID = "cover_id", coverPath = "cover_path"
+        case coverKind = "cover_kind", coverItemID = "cover_item_id"
+        case previewPaths = "preview_paths"
+    }
+}
+
+/// GET /api/cloudlib/sets 响应
+struct CloudSetsResponse: Codable, Sendable {
+    var ok: Bool = false
+    var total: Int = 0
+    var limit: Int = 0
+    var offset: Int = 0
+    var dedupCount: Int = 0
+    var sets: [CloudSet] = []
+    var error: String? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case ok, total, limit, offset
+        case dedupCount = "dedup_count", sets, error
+    }
+}

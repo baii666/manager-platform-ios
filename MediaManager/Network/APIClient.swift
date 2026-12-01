@@ -1269,14 +1269,16 @@ final class APIClient: DataProviding, @unchecked Sendable {
         // 🔴 用下标赋值而不是 Dictionary(uniqueKeysWithValues:)：
         // 后者遇到重复 key 会直接 trap（Fatal error: duplicate keys）杀掉整个 App → 启动全白。
         // per_root 里同一 net_path 挂多个 mount 很常见，去重后必然撞车。
+        // 🔴 key 口径 = 后端 Trim(netPath, "/")，只去首尾斜杠（DB 实证 root_key 形如 r18/sehuatang，
+        // 内部斜杠保留）。之前用 replacingOccurrences 去掉所有斜杠 → per-root 计数永远匹配不上。
         var counts: [String: Int] = [:]
         for p in resp.perRoot {
-            let k = p.rootNetPath.replacingOccurrences(of: "/", with: "")
+            let k = p.rootNetPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             counts[k] = (counts[k] ?? 0) + p.activeItems
         }
         resp.roots = resp.roots.map {
             var r = $0
-            r.activeItems = counts[r.netPath.replacingOccurrences(of: "/", with: "")] ?? 0
+            r.activeItems = counts[$0.netPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))] ?? 0
             return r
         }
         return resp
@@ -1317,6 +1319,46 @@ final class APIClient: DataProviding, @unchecked Sendable {
             throw DataError.http(code)
         }
         return try decoder.decode(CloudItemsResponse.self, from: data)
+    }
+
+    /// 目录卡片列表（对齐网页版 fetchSets）：首页封面网格用。
+    /// root: root_key 筛选（nil/空 = 全部）；depths 不传=后端按目录自动选层级。
+    /// 🔴 与 fetchCloudItems 同一套严格 percentEncodedQuery 编码（目录名带 +/# 的坑）。
+    func fetchCloudSets(root: String? = nil, limit: Int = 60, offset: Int = 0) async throws -> CloudSetsResponse {
+        var parts: [String] = [
+            "limit=" + encodedQueryValue(String(limit)),
+            "offset=" + encodedQueryValue(String(offset)),
+        ]
+        if let root, !root.isEmpty { parts.append("root=" + encodedQueryValue(root)) }
+        var comp = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
+        comp?.path = "/api/cloudlib/sets"
+        comp?.percentEncodedQuery = parts.joined(separator: "&")
+        guard let finalURL = comp?.url else { throw DataError.server("URL 构造失败") }
+        var req = URLRequest(url: finalURL)
+        req.httpMethod = "GET"
+        let t0 = AppFileLogger.now()
+        let (data, resp) = try await session.data(for: req)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+        AppFileLogger.shared.log("HTTP", "GET /api/cloudlib/sets [root=\(root?.isEmpty == false)] \(String(format: "%.1fms", (AppFileLogger.now() - t0) * 1000)) status=\(code) bytes=\(data.count)")
+        if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            if let err = try? decoder.decode(ErrorResponse.self, from: data), !err.error.isEmpty {
+                AppFileLogger.shared.log("HTTP", "cloudlib/sets 服务端错误: \(err.error)", level: "E")
+                throw DataError.server(err.error)
+            }
+            throw DataError.http(code)
+        }
+        return try decoder.decode(CloudSetsResponse.self, from: data)
+    }
+
+    /// 云端视频首帧封面（/api/cloudlib/video-cover）：item_id 必填，motion=1 动态 WebP。
+    /// 🔴 /api/* 需 session；这里拼 ?token=（外部场景兼容，与 subtitleURL 同做法）。
+    func cloudVideoCoverURL(itemId: Int64, motion: Bool = false) -> URL? {
+        var items: [URLQueryItem] = [URLQueryItem(name: "item_id", value: "\(itemId)")]
+        if motion { items.append(URLQueryItem(name: "motion", value: "1")) }
+        if let tok = AppSession.shared.sessionToken, !tok.isEmpty {
+            items.append(URLQueryItem(name: "token", value: tok))
+        }
+        return makeURL("/api/cloudlib/video-cover", queryItems: items)
     }
 }
 
