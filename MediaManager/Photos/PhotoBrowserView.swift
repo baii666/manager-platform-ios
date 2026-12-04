@@ -126,11 +126,15 @@ struct CloudRootListView: View {
                     VStack(alignment: .leading, spacing: 10) {
                         rootChips
                         LazyVGrid(columns: homeColumns, spacing: 10) {
-                            ForEach(vm.sets) { set in
+                            // 🔴 过滤后端把「文件」误判成目录的卡片（如 V (1).mp4 /
+                            // Ed2k LinkCreator.exe）：image_count=0 且 video_count=0，
+                            // 点进去 items 里只有 other，两个 tab 都是空的。
+                            ForEach(vm.sets.filter { $0.imageCount > 0 || $0.videoCount > 0 }) { set in
                                 NavigationLink {
-                                    // dir= 完整目录路径（hItems dir 前缀递归），root 忽略；
+                                    // dir= 完整目录路径（hItems dir 前缀递归）；
+                                    // 同时传 root_key（对齐网页版 openSet：setRoot + setDir）。
                                     // 顶栏标题取路径最后一段 = set.name
-                                    CloudBrowserView(root: nil, dir: set.dir)
+                                    CloudBrowserView(rootKey: set.rootKey, dir: set.dir)
                                 } label: {
                                     CloudSetCard(set: set)
                                 }
@@ -406,8 +410,11 @@ final class CloudRootListViewModel: ObservableObject {
 struct CloudBrowserView: View {
     /// 选中的配置目录；nil = 全部。目录列表页点进来时传入。
     var root: CloudRoot? = nil
-    /// 🔴 目录路径筛选（看图器「打开所在文件夹」用）。非 nil 时按 dir_path 精确列该目录，
-    /// root 忽略。复用本视图 = 图片+视频都能显示、都能继续点开（点图看图、点视频播放）。
+    /// 🔴 目录卡片的 root_key（网页版 openSet 同时传 root + dir）。dir 模式下一起带上，
+    /// 后端 root_key / dir_path 是 AND 关系，能进一步缩小范围、防止跨根同名目录串数据。
+    var rootKey: String? = nil
+    /// 🔴 目录路径筛选（看图器「打开所在文件夹」用）。非 nil 时按 dir_path 精确列该目录。
+    /// 复用本视图 = 图片+视频都能显示、都能继续点开（点图看图、点视频播放）。
     var dir: String? = nil
     @StateObject private var vm: CloudBrowserViewModel
     /// 🔴 视频走上下滑刷流页（与短视频同模式）：点卡片带上整批视频 + 起始下标。
@@ -423,10 +430,11 @@ struct CloudBrowserView: View {
     /// 复制网盘路径的轻提示（对齐网页版 setCopyMsg「已复制网盘路径」）
     @State private var copyToast: String?
 
-    init(root: CloudRoot? = nil, dir: String? = nil) {
+    init(root: CloudRoot? = nil, rootKey: String? = nil, dir: String? = nil) {
         self.root = root
+        self.rootKey = rootKey
         self.dir = dir
-        _vm = StateObject(wrappedValue: CloudBrowserViewModel(root: root, dir: dir))
+        _vm = StateObject(wrappedValue: CloudBrowserViewModel(root: root, rootKey: rootKey, dir: dir))
     }
 
     /// 顶栏标题：文件夹模式取目录名，全部=「全部目录」，单目录取路径最后一段。
@@ -495,10 +503,13 @@ struct CloudBrowserView: View {
             onCopyCaption: { copyRelPath($0) }
         )
         .overlay {
-            if vm.items.isEmpty && vm.isLoading {
+            // 🔴 判断必须与「实际显示的列表」一致：这里渲染的是 imagePhotos，
+            // 不能用 vm.items（含 video/other）。否则目录里只有视频或 .rar 时
+            // items 非空 → 空状态不触发 → 一片空白网格，看起来像「没有数据」。
+            if vm.imageItems.isEmpty && vm.isLoading {
                 ProgressView("加载中…")
-            } else if vm.items.isEmpty {
-                emptyState
+            } else if vm.imageItems.isEmpty {
+                emptyState(kind: "图片")
             } else if !vm.error.isEmpty && !vm.isLoading {
                 VStack { errorBanner; Spacer() }
             }
@@ -546,7 +557,7 @@ struct CloudBrowserView: View {
             if vm.videoItems.isEmpty && vm.isLoading {
                 ProgressView("加载中…")
             } else if vm.videoItems.isEmpty {
-                emptyState
+                emptyState(kind: "视频")
             }
         }
     }
@@ -639,15 +650,16 @@ struct CloudBrowserView: View {
         }
     }
 
-    private var emptyState: some View {
+    /// 空状态：区分「请求失败」和「这个目录确实没有该类型的内容」。
+    /// 🔴 诊断信息显示实际拉到的条目数 —— 目录里只有视频/只有 .rar 时，
+    /// 图片 tab 会是空但「共 N 项」不为 0，用户能一眼看懂，不再误以为没数据。
+    @ViewBuilder
+    private func emptyState(kind: String = "") -> some View {
         VStack(spacing: 10) {
             Image(systemName: "cloud").font(.system(size: 44)).foregroundStyle(.secondary)
-            Text(vm.error.isEmpty ? "云端库为空或尚未同步" : vm.error)
-                .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
-            if vm.error.isEmpty {
-                Text("在网页端点「同步目录树」后即可在此浏览")
-                    .font(.caption2).foregroundStyle(.tertiary)
-            } else {
+            if !vm.error.isEmpty {
+                Text(vm.error)
+                    .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
                 Button {
                     Task { await vm.retry() }
                 } label: {
@@ -656,6 +668,21 @@ struct CloudBrowserView: View {
                 }
                 .buttonStyle(.plain)
                 .padding(.top, 4)
+            } else if vm.total > 0 {
+                // 拉到了内容但没有目标类型：明确告诉用户去另一个 tab 看
+                Image(systemName: kind == "图片" ? "film" : "photo")
+                    .font(.title2).foregroundStyle(.orange)
+                Text("此目录没有\(kind)")
+                    .font(.subheadline).foregroundStyle(.secondary)
+                Text("共 \(vm.total) 项（图片 \(vm.imageItems.count) · 视频 \(vm.videoItems.count)），试试顶部另一个标签")
+                    .font(.caption2).foregroundStyle(.tertiary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 24)
+            } else {
+                Text("云端库为空或尚未同步")
+                    .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                Text("在网页端点「同步目录树」后即可在此浏览")
+                    .font(.caption2).foregroundStyle(.tertiary)
             }
         }
         .frame(maxWidth: .infinity, minHeight: 320)
@@ -796,7 +823,9 @@ final class CloudBrowserViewModel: ObservableObject {
     private let client: APIClient?
     /// 当前选中的配置目录（nil = 全部目录）。作为 root_key 筛选传给 items 接口。
     let root: CloudRoot?
-    /// 🔴 目录路径筛选（看图器「打开所在文件夹」）。非 nil 时按 dir_path 列该目录，忽略 root。
+    /// 🔴 目录卡片的 root_key：dir 模式下用它做 root 筛选（对齐网页版 setRoot+setDir）。
+    let rootKey: String?
+    /// 🔴 目录路径筛选（看图器「打开所在文件夹」）。非 nil 时按 dir_path 列该目录。
     let dir: String?
     /// 一次拉混合数据本地分组：视频占比小，页大一点减少「加载更多」点击
     private let pageSize = 200
@@ -806,8 +835,9 @@ final class CloudBrowserViewModel: ObservableObject {
     /// 避免残页 append 进新列表造成排序错乱。
     private var epoch = 0
 
-    init(root: CloudRoot? = nil, dir: String? = nil, client: APIClient? = nil) {
+    init(root: CloudRoot? = nil, rootKey: String? = nil, dir: String? = nil, client: APIClient? = nil) {
         self.root = root
+        self.rootKey = rootKey
         self.dir = dir
         self.client = client ?? AppSession.shared.client
     }
@@ -893,8 +923,11 @@ final class CloudBrowserViewModel: ObservableObject {
         isLoading = true
         defer { if myEpoch == epoch { isLoading = false } }
         do {
+            // 🔴 dir 模式下 root 用 set 带来的 rootKey（对齐网页版）；
+            // 看图器「打开所在文件夹」进来时没有 rootKey，才退回 nil（dir 已唯一）。
+            let resolvedRoot: String? = dir != nil ? (rootKey ?? root?.key) : root?.key
             let resp = try await client.fetchCloudItems(
-                type: nil, dir: dir, root: dir != nil ? nil : root?.key,
+                type: nil, dir: dir, root: resolvedRoot,
                 q: query.isEmpty ? nil : query,
                 limit: pageSize, offset: offset)
             guard myEpoch == epoch else { return }   // 代次已变：丢弃过期结果
