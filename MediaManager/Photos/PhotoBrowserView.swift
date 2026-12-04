@@ -135,6 +135,12 @@ struct CloudRootListView: View {
                                     // 同时传 root_key（对齐网页版 openSet：setRoot + setDir）。
                                     // 顶栏标题取路径最后一段 = set.name
                                     CloudBrowserView(rootKey: set.rootKey, dir: set.dir)
+                                        // 🔴 必须给不同目录不同 identity：NavigationStack 里
+                                        // destination 视图类型相同，SwiftUI 会复用同一个实例，
+                                        // 导致 @StateObject 的 vm 保留上一个目录的 items →
+                                        // loadInitial 的 guard(items.isEmpty) 直接 return，
+                                        // 点新目录永远不加载、显示空白。.id 强制重建。
+                                        .id("dir:\(set.dir)")
                                 } label: {
                                     CloudSetCard(set: set)
                                 }
@@ -476,7 +482,11 @@ struct CloudBrowserView: View {
                           externalItems: request.items,
                           onClose: { feedRequest = nil })
         }
-        .task { await vm.loadInitial() }
+        // 🔴 id 绑定目录：换目录/重新进入时强制重新执行，不要用 loadInitial 的
+        // guard(items.isEmpty)（视图复用时 items 非空会直接 return，永远不加载）。
+        .task(id: "\(dir ?? "")|\(rootKey ?? "")|\(root?.key ?? "")") {
+            await vm.reload()
+        }
     }
 
     /// 🔴 图片走项目现成的瀑布流组件 PhotoGrid（MasonryLayout 按图片真实宽高比排版），
@@ -931,6 +941,8 @@ final class CloudBrowserViewModel: ObservableObject {
                 q: query.isEmpty ? nil : query,
                 limit: pageSize, offset: offset)
             guard myEpoch == epoch else { return }   // 代次已变：丢弃过期结果
+            // 🔴 诊断：把实际请求参数和返回写进文件日志，空数据时可一眼定位
+            AppFileLogger.shared.log("CLOUD", "items dir=\(dir ?? "nil") root=\(resolvedRoot ?? "nil") offset=\(offset) ok=\(resp.ok) total=\(resp.total) got=\(resp.items.count) err=\(resp.error ?? "")")
             if resp.ok || !resp.items.isEmpty {
                 total = resp.total
                 if replace {
