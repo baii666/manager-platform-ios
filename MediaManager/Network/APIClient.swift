@@ -1347,7 +1347,14 @@ final class APIClient: DataProviding, @unchecked Sendable {
             }
             throw DataError.http(code)
         }
-        return try decoder.decode(CloudSetsResponse.self, from: data)
+        do {
+            return try decoder.decode(CloudSetsResponse.self, from: data)
+        } catch {
+            // 🔴 解码失败必须落日志：曾因纯视频目录 preview_paths:null 让整页解码失败，
+            // UI 只显示「还没有入库内容」，看不出真因。
+            AppFileLogger.shared.log("HTTP", "cloudlib/sets 解码失败: \(error) bytes=\(data.count)", level: "E")
+            throw error
+        }
     }
 
     /// 云端视频首帧封面（/api/cloudlib/video-cover）：item_id 必填，motion=1 动态 WebP。

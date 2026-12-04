@@ -159,11 +159,27 @@ struct CloudRootListView: View {
                         }
                         .padding(.horizontal, 10)
 
+                        // 🔴 空列表且请求失败时必须显示错误 + 重试：
+                        // 之前的错误提示带了 `!vm.sets.isEmpty` 条件，解码整页失败时
+                        // 列表为空、错误被藏起来，只显示「还没有入库内容」，根本看不出是请求挂了。
                         if vm.sets.isEmpty && !vm.setsLoading {
-                            Text("还没有入库内容——在网页端点「同步目录树」后即可在此浏览")
-                                .font(.caption).foregroundStyle(.secondary)
-                                .frame(maxWidth: .infinity)
-                                .padding(.top, 60)
+                            if vm.setsError.isEmpty {
+                                Text("还没有入库内容——在网页端点「同步目录树」后即可在此浏览")
+                                    .font(.caption).foregroundStyle(.secondary)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.top, 60)
+                            } else {
+                                VStack(spacing: 8) {
+                                    Image(systemName: "exclamationmark.triangle")
+                                        .font(.title2).foregroundStyle(.orange)
+                                    Text("目录卡片加载失败：\(vm.setsError)")
+                                        .font(.caption).foregroundStyle(.orange)
+                                        .multilineTextAlignment(.center)
+                                    Button("重试") { Task { await vm.reloadSets() } }
+                                        .buttonStyle(.plain).foregroundStyle(Theme.brand)
+                                }
+                                .frame(maxWidth: .infinity).padding(.top, 60)
+                            }
                         }
                         if !vm.setsError.isEmpty && !vm.sets.isEmpty {
                             Text("\(vm.setsError) · 下拉重试")

@@ -1862,6 +1862,29 @@ struct CloudSet: Identifiable, Codable, Sendable {
         case coverKind = "cover_kind", coverItemID = "cover_item_id"
         case previewPaths = "preview_paths"
     }
+
+    /// 🔴 后端 samplePreview 在无图片时返回 Go nil → JSON `preview_paths: null`。
+    /// Swift 合成解码遇到 null 赋给非可选 [String] 会让**整个 CloudSetsResponse 解码失败**，
+    /// 表现为首页一张目录卡都没有（实测 r18/sehuatang 37 张卡里 2 张是 null）。
+    /// 所有字段用 decodeIfPresent 兜底，null 一律当空值，卡片照常展示（纯视频目录走视频封面）。
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        rootKey = try c.decodeIfPresent(String.self, forKey: .rootKey) ?? ""
+        dir = try c.decodeIfPresent(String.self, forKey: .dir) ?? ""
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        relDir = try c.decodeIfPresent(String.self, forKey: .relDir) ?? ""
+        depth = try c.decodeIfPresent(Int.self, forKey: .depth) ?? 0
+        imageCount = try c.decodeIfPresent(Int.self, forKey: .imageCount) ?? 0
+        videoCount = try c.decodeIfPresent(Int.self, forKey: .videoCount) ?? 0
+        otherCount = try c.decodeIfPresent(Int.self, forKey: .otherCount) ?? 0
+        itemCount = try c.decodeIfPresent(Int.self, forKey: .itemCount) ?? 0
+        lastSeen = try c.decodeIfPresent(String.self, forKey: .lastSeen) ?? ""
+        coverID = try c.decodeIfPresent(Int64.self, forKey: .coverID) ?? 0
+        coverPath = try c.decodeIfPresent(String.self, forKey: .coverPath) ?? ""
+        coverKind = try c.decodeIfPresent(String.self, forKey: .coverKind) ?? ""
+        coverItemID = try c.decodeIfPresent(Int64.self, forKey: .coverItemID) ?? 0
+        previewPaths = try c.decodeIfPresent([String].self, forKey: .previewPaths) ?? []
+    }
 }
 
 /// GET /api/cloudlib/sets 响应
